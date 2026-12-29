@@ -49,11 +49,15 @@ footer{color:var(--suave);font-size:13px;margin:16px 0}a{color:var(--linea)}
   integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
 <script>
 'use strict';
-const juego = new URLSearchParams(location.search).has('sailaway');
+const pedido = new URLSearchParams(location.search);
+const juego = pedido.has('sailaway');
+// Cada barco comparte en su rama. Sólo letras, números y guiones.
+const barco = (pedido.get('barco') || '').replace(/[^a-z0-9-]/g, '');
+const rama = juego ? 'sailaway' : barco ? `barco-${barco}` : 'datos';
 const duenio = location.hostname.endsWith('.github.io') ? location.hostname.split('.')[0] : 'adrianfonq';
 const pagina = location.hostname.endsWith('.github.io') ? location.pathname.split('/')[1] : 'glory-en-vivo';
 const base = window.BASE_DE_PRUEBA ||
-  `https://raw.githubusercontent.com/${duenio}/${pagina}/${juego ? 'sailaway' : 'datos'}/`;
+  `https://raw.githubusercontent.com/${duenio}/${pagina}/${rama}/`;
 const $ = id => document.getElementById(id);
 const nuevo = (tag, texto, clase) => {
   const e = document.createElement(tag);
