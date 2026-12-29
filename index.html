@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<title>El barco en vivo</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+  integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
+<style>
+:root{--fondo:#f4f6f8;--panel:#fff;--texto:#10202c;--suave:#5a6b78;--borde:#d9e0e6;--linea:#1f6feb;--alerta:#b42318;--ruta:#8a5a00}
+@media (prefers-color-scheme:dark){:root{--fondo:#0b1620;--panel:#132330;--texto:#e8eff4;--suave:#9db0be;--borde:#26394a;--linea:#6ea8ff;--alerta:#ff8a7a;--ruta:#e0a83c}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--fondo);color:var(--texto);font:16px/1.4 system-ui,sans-serif}
+main{max-width:1100px;margin:0 auto;padding:16px}
+h1{font-size:26px;margin:0}h2{font-size:15px;margin:0 0 8px;color:var(--suave);font-weight:600}
+#cabeza{display:flex;flex-wrap:wrap;gap:4px 14px;align-items:baseline;margin-bottom:12px}
+#cuando{color:var(--suave)}.viejo{color:var(--alerta)!important;font-weight:600}
+.aviso{border:1px solid var(--ruta);border-radius:8px;padding:8px 12px;margin-bottom:12px}
+.alarma{border-color:var(--alerta);color:var(--alerta);font-weight:600}
+#mapa{height:min(60vh,520px);border-radius:10px;border:1px solid var(--borde);background:var(--panel)}
+.grilla{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:12px;margin-top:12px}
+section{background:var(--panel);border:1px solid var(--borde);border-radius:10px;padding:12px 14px;min-width:0}
+dl{margin:0}dl div{display:flex;justify-content:space-between;gap:12px;padding:4px 0;border-top:1px solid var(--borde)}
+dl div:first-child{border-top:0}dt{color:var(--suave)}dd{margin:0;text-align:right;font-weight:600;overflow-wrap:anywhere}
+section svg{display:block;width:100%;height:150px;touch-action:pan-y}section svg text{fill:var(--suave);font-size:11px}
+.valor{min-height:20px;font-size:13px;color:var(--suave)}
+ul{margin:0;padding:0;list-style:none}li{padding:6px 0;border-top:1px solid var(--borde);overflow-wrap:anywhere}li:first-child{border-top:0}
+time{color:var(--suave);font-size:13px;display:block}
+footer{color:var(--suave);font-size:13px;margin:16px 0}a{color:var(--linea)}
+.barco{color:var(--alerta)}
+</style>
+</head>
+<body>
+<main>
+<noscript><p class="aviso">Los datos, sin JavaScript, están en
+<a href="https://raw.githubusercontent.com/adrianfonq/glory-en-vivo/datos/estado.json">estado.json</a>.</p></noscript>
+<div id="cabeza"><h1 id="barco">Buscando el barco…</h1><span id="estado"></span><span id="cuando" aria-live="polite"></span></div>
+<div id="avisos"></div>
+<div id="mapa" hidden></div>
+<div class="grilla" id="graficos"></div>
+<div class="grilla" id="grupos"></div>
+<div class="grilla"><section id="notas" hidden style="grid-column:1/-1"><h2>Bitácora</h2><ul></ul></section></div>
+<footer>Sale de los instrumentos del barco, cada 5 minutos si hay señal. Las horas son las de tu lugar; las llegadas, las del barco. No sirve para navegar ni para un rescate.
+<a id="crudo">Los datos solos</a></footer>
+</main>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+  integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+<script>
+'use strict';
+const juego = new URLSearchParams(location.search).has('sailaway');
+const duenio = location.hostname.endsWith('.github.io') ? location.hostname.split('.')[0] : 'adrianfonq';
+const pagina = location.hostname.endsWith('.github.io') ? location.pathname.split('/')[1] : 'glory-en-vivo';
+const base = window.BASE_DE_PRUEBA ||
+  `https://raw.githubusercontent.com/${duenio}/${pagina}/${juego ? 'sailaway' : 'datos'}/`;
+const $ = id => document.getElementById(id);
+const nuevo = (tag, texto, clase) => {
+  const e = document.createElement(tag);
+  if (texto != null) e.textContent = texto;
+  if (clase) e.className = clase;
+  return e;
+};
+$('crudo').href = base + 'estado.json';
+const pedazos = new Map();
+let mapa, capas, estado, encuadrado = false;
+
+const hora = d => d.toLocaleString('es-AR', {day:'numeric', month:'numeric', hour:'2-digit', minute:'2-digit', hour12: false});
+function hace(d) {
+  const m = Math.max(0, Math.round((Date.now() - d) / 60000));
+  return m < 1 ? 'recién' : m < 60 ? `hace ${m} min` : m < 2880 ? `hace ${Math.floor(m / 60)} h ${m % 60} min` : `hace ${Math.floor(m / 1440)} días`;
+}
+async function traer(archivo, fresco) {
+  // La copia intermedia de GitHub dura cinco minutos: con el minuto en la
+  // dirección no se la espera.
+  const r = await fetch(base + archivo + (fresco ? '?t=' + Math.floor(Date.now() / 60000) : ''));
+  if (!r.ok) throw new Error(r.status);
+  return r.json();
+}
+
+function cabeza() {
+  if (!estado) return;
+  const d = new Date(estado.enviado), minutos = (Date.now() - d) / 60000;
+  const compartiendo = !!estado.instrumentos;
+  $('barco').textContent = document.title = estado.barco;
+  $('estado').textContent = compartiendo && minutos > 20 ? 'Sin señal' : estado.estado;
+  $('cuando').textContent = `Último dato: ${hace(d)} (${hora(d)})`;
+  $('cuando').className = compartiendo && minutos > 20 ? 'viejo' : '';
+}
+
+function dibujarMapa(filas) {
+  const aca = estado.posicion;
+  $('mapa').hidden = !aca || !window.L;
+  if (!aca || !window.L) return;
+  if (!mapa) {
+    // La rueda baja la página; con un clic en el mapa pasa a hacer zoom.
+    mapa = L.map('mapa', {scrollWheelZoom: false});
+    mapa.on('click', () => mapa.scrollWheelZoom.enable());
+    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom: 17,
+      attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'}).addTo(mapa);
+    capas = L.layerGroup().addTo(mapa);
+  }
+  capas.clearLayers();
+  // Del otro lado del meridiano 180 la línea seguiría dando la vuelta al mundo.
+  const cerca = lon => lon + 360 * Math.round((aca.lon - lon) / 360);
+  const color = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+  const ruta = (estado.ruta || []).map(w => [w.lat, cerca(w.lon), w.nombre]);
+  if (ruta.length) L.polyline(ruta.map(w => [w[0], w[1]]), {color: color('--ruta'), weight: 2, dashArray: '6 6'}).addTo(capas);
+  ruta.forEach((w, i) => L.circleMarker([w[0], w[1]], {radius: i === estado.siguiente ? 7 : 4, color: color('--ruta'), fillOpacity: i === estado.siguiente ? .9 : .3})
+    .bindTooltip(nuevo('span', w[2])).addTo(capas));
+  const camino = filas.map(f => [f.lat, cerca(f.lon)]);
+  camino.push([aca.lat, aca.lon]);
+  L.polyline(camino, {color: color('--linea'), weight: 3}).addTo(capas);
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '-12 -12 24 24');
+  svg.style.cssText = 'width:30px;height:30px';
+  const p = document.createElementNS(svg.namespaceURI, 'path');
+  p.setAttribute('d', 'M0,-11 L7,9 L0,5 L-7,9 Z');
+  p.setAttribute('fill', color('--alerta')); p.setAttribute('stroke', '#fff'); p.setAttribute('stroke-width', '1.5');
+  p.setAttribute('transform', `rotate(${Number(estado.cog) || 0})`);
+  svg.append(p);
+  L.marker([aca.lat, aca.lon], {icon: L.divIcon({html: svg, className: 'barco', iconSize: [30, 30], iconAnchor: [15, 15]}), title: estado.barco}).addTo(capas);
+  if (!encuadrado) {
+    encuadrado = true;
+    mapa.fitBounds(L.latLngBounds(camino).pad(.2), {maxZoom: 13});
+  }
+}
+
+function grafico(titulo, filas, campo, unidad, angulo) {
+  const puntos = filas.filter(f => f[campo] != null);
+  if (puntos.length < 3) return null;
+  const caja = nuevo('section');
+  caja.append(nuevo('h2', titulo));
+  const valor = nuevo('div', '', 'valor');
+  // La dirección va de corrido: de 350 a 10 son veinte grados, no 340.
+  const ys = [];
+  for (const f of puntos) {
+    const y = f[campo], antes = ys[ys.length - 1];
+    ys.push(angulo && antes != null ? antes + ((y - antes + 540) % 360 + 360) % 360 - 180 : y);
+  }
+  // El ancho de verdad: estirado, los números salen deformados.
+  const total = $('graficos').clientWidth, columnas = Math.max(1, Math.floor((total + 12) / 312));
+  const W = Math.max(240, (total - 12 * (columnas - 1)) / columnas - 30), H = 150, izq = 34, der = 8, sup = 8, inf = 20;
+  const t0 = puntos[0].t, t1 = puntos[puntos.length - 1].t;
+  let lo = Math.min(...ys), hi = Math.max(...ys);
+  if (!angulo) lo = 0;
+  if (hi - lo < (angulo ? 20 : 2)) hi = lo + (angulo ? 20 : 2);
+  const x = t => izq + (W - izq - der) * (t - t0) / Math.max(1, t1 - t0);
+  const y = v => sup + (H - sup - inf) * (hi - v) / (hi - lo);
+  const NS = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(NS, 'svg');
+  svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+  svg.setAttribute('role', 'img'); svg.setAttribute('aria-label', titulo);
+  const pone = (tag, attrs, texto) => { const e = document.createElementNS(NS, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); if (texto != null) e.textContent = texto; svg.append(e); return e; };
+  const muestra = v => angulo ? String(Math.round((v % 360 + 360) % 360)).padStart(3, '0') + '°' : v.toLocaleString('es-AR', {maximumFractionDigits: 1});
+  for (const v of [lo, (lo + hi) / 2, hi]) {
+    pone('line', {x1: izq, x2: W - der, y1: y(v), y2: y(v), stroke: 'var(--borde)', 'vector-effect': 'non-scaling-stroke'});
+    pone('text', {x: 0, y: y(v) + 4}, muestra(v));
+  }
+  pone('text', {x: izq, y: H - 4}, hora(new Date(t0)));
+  pone('text', {x: W - der, y: H - 4, 'text-anchor': 'end'}, hora(new Date(t1)));
+  // Donde no hubo datos por más de media hora, la línea se corta.
+  let d = '';
+  puntos.forEach((f, i) => d += (i && f.t - puntos[i - 1].t < 1.8e6 ? 'L' : 'M') + x(f.t).toFixed(1) + ',' + y(ys[i]).toFixed(1));
+  pone('path', {d, fill: 'none', stroke: 'var(--linea)', 'stroke-width': 2, 'vector-effect': 'non-scaling-stroke'});
+  const guia = pone('line', {y1: sup, y2: H - inf, stroke: 'var(--suave)', visibility: 'hidden', 'vector-effect': 'non-scaling-stroke'});
+  const di = f => valor.textContent = `${hora(new Date(f.t))}: ${muestra(f[campo])}${unidad}`;
+  const ultimo = puntos[puntos.length - 1];
+  di(ultimo);
+  svg.addEventListener('pointermove', e => {
+    const r = svg.getBoundingClientRect();
+    const t = t0 + (t1 - t0) * ((e.clientX - r.left) / r.width * W - izq) / (W - izq - der);
+    const f = puntos.reduce((a, b) => Math.abs(b.t - t) < Math.abs(a.t - t) ? b : a);
+    guia.setAttribute('x1', x(f.t)); guia.setAttribute('x2', x(f.t)); guia.setAttribute('visibility', 'visible');
+    di(f);
+  });
+  svg.addEventListener('pointerleave', () => { guia.setAttribute('visibility', 'hidden'); di(ultimo); });
+  caja.append(valor, svg);
+  return caja;
+}
+
+let ultimas = [];
+function graficos() {
+  $('graficos').replaceChildren(...[
+    grafico('Viento real', ultimas, 'tws', ' kn'),
+    grafico('Dirección del viento', ultimas, 'twd', '', true),
+    grafico('Velocidad sobre el fondo', ultimas, 'sog', ' kn'),
+    grafico('Profundidad', ultimas, 'prof', ' m'),
+  ].filter(Boolean));
+}
+
+function dibujar(filas) {
+  ultimas = filas;
+  cabeza();
+  $('avisos').replaceChildren(
+    ...(estado.aviso ? [nuevo('p', estado.aviso, 'aviso')] : []),
+    ...(estado.alarmas || []).map(a => nuevo('p', 'Alarma: ' + a, 'aviso alarma')));
+  dibujarMapa(filas);
+  graficos();
+  $('grupos').replaceChildren(...(estado.instrumentos || []).map(g => {
+    const s = nuevo('section'), dl = nuevo('dl');
+    s.append(nuevo('h2', g.grupo), dl);
+    for (const {nombre, valor} of g.datos) {
+      const div = nuevo('div'); div.append(nuevo('dt', nombre), nuevo('dd', valor)); dl.append(div);
+    }
+    return s;
+  }));
+  $('notas').hidden = !(estado.notas || []).length;
+  $('notas').querySelector('ul').replaceChildren(...(estado.notas || []).map(n => {
+    const li = nuevo('li'); li.append(nuevo('time', hora(new Date(n.hora))), n.texto); return li;
+  }));
+}
+
+async function actualizar() {
+  try {
+    const leido = await traer('estado.json', true);
+    if (estado && leido.enviado === estado.enviado) return cabeza();
+    const nombres = leido.recorrido || [];
+    // Los pedazos viejos no cambian; el último sí, y el anterior puede haber
+    // quedado a medias sin señal.
+    await Promise.all(nombres.map(async (n, i) => {
+      if (!pedazos.has(n) || i >= nombres.length - 2) pedazos.set(n, await traer(n, true));
+    }));
+    for (const n of [...pedazos.keys()]) if (!nombres.includes(n)) pedazos.delete(n);
+    estado = leido;
+    dibujar(nombres.flatMap(n => pedazos.get(n)).map(f => {
+      const o = {}; leido.columnas.forEach((c, i) => o[c] = f[i]); o.t = o.minuto * 60000; return o;
+    }));
+  } catch (e) {
+    if (!estado) $('barco').textContent = 'Todavía no hay nada compartido';
+  }
+}
+addEventListener('resize', () => { if (estado) graficos(); });
+actualizar();
+setInterval(() => { if (!document.hidden) actualizar(); }, 60000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) actualizar(); });
+</script>
+</body>
+</html>
